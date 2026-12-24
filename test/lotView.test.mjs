@@ -193,4 +193,118 @@ scenario('point 7: no invented opening balance entry under a filter', () => {
   assert.equal(showOpeningFallback(0, 0, {}, ''), false);
 });
 
+// bought parts and parts from stock (TASK.md)
+const FILTERS = ['s1', 's2', 's4', NO_SUPPLIER];
+const lot = (supplierId, supplierName, quantity) => ({ supplierId, supplierName, quantity });
+const alpha = (n) => lot('s1', 'Alpha', n);
+const beta = (n) => lot('s2', 'Beta', n);
+const bought = (more) => ({ source: 'PROCUREMENT', supplierId: 's1', supplierName: 'Alpha', quantity: 10, receivedQty: 10, ...more });
+const lotPairs = (lots) => lots.map(l => [l.supplierId, l.quantity]);
+const figures = (part) => ['s1', 's2'].map(f => [partShare(part, f, part.quantity), partReceived(part, f, part.receivedQty), partConsumed(part, f, part.consumedQty)]);
+const addsUp = (part, units) => {
+  for (const fn of [partShare, partReceived, partConsumed]) {
+    const total = Math.round(FILTERS.reduce((n, f) => n + fn(part, f, units), 0) * 1000) / 1000;
+    assert.equal(total, fn(part, '', units), `${fn.name} of ${units}`);
+  }
+};
+
+scenario('bought part: the table, before and after use', () => {
+  const table = [
+    [3, [alpha(3)], 3, 0], [3, [beta(3)], 0, 3], [10, [alpha(10)], 10, 0], [10, [beta(10)], 0, 10],
+  ];
+  for (const source of ['PROCUREMENT', 'CONSUMED']) for (const [consumedQty, takenSupplierLots, a, b] of table) {
+    const part = bought({ source, consumedQty, takenSupplierLots });
+    const before = JSON.stringify(part);
+    assert.deepEqual(figures(part), [[10, 10, a], [0, 0, b]]);
+    assert.deepEqual(lotPairs(partLots(part)), [['s1', 10]]);
+    assert.equal(partInView(part, 's1'), true);
+    assert.equal(partInView(part, 's2'), b > 0);
+    for (const units of [0, 1, consumedQty, 10]) addsUp(part, units);
+    assert.equal(JSON.stringify(part), before);
+  }
+});
+
+scenario('bought part: no list, a list too short, a list too long', () => {
+  const noList = bought({ consumedQty: 4 });
+  assert.deepEqual(figures(noList), [[10, 10, 0], [0, 0, 0]]);
+  assert.equal(partConsumed(noList, NO_SUPPLIER, 4), 4);
+  assert.equal(partInView(noList, NO_SUPPLIER), true);
+  const short = bought({ consumedQty: 5, takenSupplierLots: [beta(2)] });
+  assert.deepEqual([partConsumed(short, 's1', 5), partConsumed(short, 's2', 5), partConsumed(short, NO_SUPPLIER, 5)], [0, 2, 3]);
+  const one = bought({ takenSupplierLots: [beta(6)] });
+  assert.equal(partConsumed(one, 's2', 4), 4);
+  const several = bought({ takenSupplierLots: [alpha(6), beta(4)] });
+  assert.deepEqual([partConsumed(several, 's1', 4), partConsumed(several, 's2', 4), partConsumed(several, NO_SUPPLIER, 4)], [0, 0, 4]);
+  for (const part of [noList, short, one, several]) for (const units of [0, 1, 5, 10, 12]) addsUp(part, units);
+});
+
+scenario('bought part: only the arrived units supply a line; without a supplier id they have no recorded supplier', () => {
+  assert.deepEqual(lotPairs(orderItemLots(trade(bought({ takenSupplierLots: [beta(3)] })), 0, 10)), [['s1', 10]]);
+  assert.deepEqual(lotPairs(orderItemLots(trade(bought({ receivedQty: 0, takenSupplierLots: [beta(3)] })), 0, 10)), [[null, 10]]);
+  const nameless = { source: 'CONSUMED', quantity: 5, receivedQty: 5, consumedQty: 2, takenSupplierLots: [beta(2)] };
+  assert.deepEqual(lotPairs(partLots(nameless)), [[null, 5]]);
+  assert.equal(partShare(nameless, NO_SUPPLIER, 5), 5);
+  assert.equal(partConsumed(nameless, 's2', 2), 2);
+  assert.equal(partInView(nameless, 's2'), true);
+});
+
+scenario('delivered trading line: each bought part still supplies what arrived', () => {
+  const line = trade(
+    bought({ source: 'CONSUMED', quantity: 2, receivedQty: 2, consumedQty: 2 }),
+    bought({ source: 'CONSUMED', supplierId: 's2', supplierName: 'Beta', quantity: 4, receivedQty: 4, consumedQty: 4, takenSupplierLots: [alpha(4)] }),
+  );
+  assert.deepEqual(lotPairs(orderItemLots(line, 0, 6)), [['s1', 2], ['s2', 4]]);
+});
+
+scenario('fully used part from stock: still from stock, whatever its status', () => {
+  for (const receivedQty of [undefined, 0, '']) {
+    const part = { source: 'CONSUMED', status: 'RESERVED', quantity: 4, receivedQty, consumedQty: 4, takenSupplierLots: [beta(3)] };
+    assert.deepEqual(lotPairs(partLots(part)), [['s2', 3], [null, 1]]);
+    assert.deepEqual(lotPairs(orderItemLots(trade(part), 0, 4)), [['s2', 3], [null, 1]]);
+    assert.equal(partConsumed(part, 's2', 4), 3);
+    assert.equal(partConsumed(part, NO_SUPPLIER, 4), 1);
+    addsUp(part, 4);
+  }
+});
+
+scenario('decimals: a line of 2.2 and 1.1', () => {
+  const line = trade(bought({ quantity: 2.2, receivedQty: 2.2 }), bought({ supplierId: 's4', supplierName: 'Delta', quantity: 1.1, receivedQty: 1.1 }));
+  assert.deepEqual(lotPairs(orderItemLots(line, 0, 3.3)), [['s1', 2.2], ['s4', 1.1]]);
+  assert.deepEqual(intakeView(line, 0, 3.3, NO_SUPPLIER), { lots: [], inHub: 0, ready: 0, manufactured: 0 });
+});
+
+scenario('decimals: 3.3 used of a bought part', () => {
+  const part = bought({ quantity: 3.3, receivedQty: 3.3, consumedQty: 3.3, takenSupplierLots: [alpha(2.2), beta(1.1)] });
+  assert.deepEqual(FILTERS.map(f => partConsumed(part, f, 3.3)), [2.2, 1.1, 0, 0]);
+  addsUp(part, 3.3);
+});
+
+scenario('decimals: 0.1 and 0.7', () => {
+  const part = { source: 'STOCK', quantity: 0.8, takenSupplierLots: [alpha(0.1), beta(0.7)] };
+  assert.deepEqual(lotPairs(partLots(part)), [['s1', 0.1], ['s2', 0.7]]);
+  assert.deepEqual(lotPairs(orderItemLots(trade(part), 0, 0.8)), [['s1', 0.1], ['s2', 0.7]]);
+  assert.deepEqual(lotPairs(orderItemLots(trade(part), 0.1, 0.8)), [[null, 0.7]]);
+  assert.equal(lineBelongsTo(trade(bought({ quantity: 0.1 }), bought({ quantity: 0.7 })), 's1', 0.8), true);
+  addsUp(part, 0.8);
+});
+
+scenario('decimals: views are rounded and hold no empty entry', () => {
+  const item = { supplierLots: [{ ...alpha(0.1), reserved: 0 }, { ...alpha(0.2), reserved: 1e-16 }, { ...beta(0.1 + 0.2 - 0.3), reserved: -0 }] };
+  assert.deepEqual(lotPairs(lotsForView(item, '')), [['s1', 0.1], ['s1', 0.2]]);
+  assert.deepEqual(supplierStock(item, 's1'), { onHand: 0.3, reserved: 0 });
+  assert.deepEqual(viewForSupplier([item], 's1').map(i => [i.quantityInStock, i.quantityReserved]), [[0.3, 0]]);
+  assert.deepEqual(viewForSupplier([item], 's2'), []);
+  assert.deepEqual(lotsOf({ quantityInStock: 1e-16 }), []);
+  assert.equal(showOpeningFallback(0, 1e-16, {}, ''), false);
+});
+
+scenario('missing or odd part fields never crash', () => {
+  for (const part of [undefined, null, {}, { takenSupplierLots: [null, 'x', {}] }, { supplierId: 's1', quantity: 'many', takenSupplierLots: 5 }]) {
+    partLots(part);
+    for (const f of ['', 's1', NO_SUPPLIER]) { partShare(part, f, 1); partReceived(part, f, undefined); partConsumed(part, f, 1); partInView(part, f); }
+    orderItemLots(trade(part), 0, 2);
+    lineBelongsTo(trade(part), 's1', 2);
+  }
+});
+
 console.log(count + ' scenarios passed');
